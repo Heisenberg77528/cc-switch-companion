@@ -1,0 +1,43 @@
+name: CCSwitchRemote
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  CCSwitchRemote:
+    type: application
+    platform: iOS
+    sources: [CCSwitchRemote]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.ccswitch.remote
+        PRODUCT_NAME: CCSwitchRemote
+        MARKETING_VERSION: 0.3.2
+        CURRENT_PROJECT_VERSION: 9
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_FILE: CCSwitchRemote/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+  CCSwitchRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies: [target: CCSwitchRemote]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+schemes:
+  CCSwitchRemote:
+    build:
+      targets:
+        CCSwitchRemote: all
+        CCSwitchRemoteTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: true
+      targets:
+        - name: CCSwitchRemoteTests

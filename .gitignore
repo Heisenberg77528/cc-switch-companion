@@ -1,0 +1,30 @@
+.DS_Store
+
+# Local secrets and signing material
+.env
+.env.*
+*.mobileprovision
+*.p12
+*.cer
+*.key
+*.pem
+
+# Build products
+build/
+dist/
+target/
+DerivedData/
+*.xcarchive/
+
+# JavaScript dependencies
+node_modules/
+
+# Bootstrapped CC Switch source (fixed commit + patch are tracked separately)
+upstream/cc-switch/
+
+# Xcode user state
+*.xcuserstate
+xcuserdata/
+
+# Local social-media drafts and exports
+docs/xiaohongshu/

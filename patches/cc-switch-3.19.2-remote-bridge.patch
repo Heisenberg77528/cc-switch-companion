@@ -1,0 +1,550 @@
+diff --git a/src-tauri/src/database/dao/failover.rs b/src-tauri/src/database/dao/failover.rs
+index ac01fc5..347b26d 100644
+--- a/src-tauri/src/database/dao/failover.rs
++++ b/src-tauri/src/database/dao/failover.rs
+@@ -113,6 +113,44 @@ impl Database {
+         Ok(())
+     }
+ 
++    /// 原子替换故障转移队列成员及顺序。
++    pub fn replace_failover_queue(
++        &self,
++        app_type: &str,
++        provider_ids: &[String],
++    ) -> Result<(), AppError> {
++        let mut conn = lock_conn!(self.conn);
++        let transaction = conn
++            .transaction()
++            .map_err(|e| AppError::Database(e.to_string()))?;
++        transaction
++            .execute(
++                "UPDATE providers SET in_failover_queue = 0 WHERE app_type = ?1",
++                [app_type],
++            )
++            .map_err(|e| AppError::Database(e.to_string()))?;
++
++        for (sort_index, provider_id) in provider_ids.iter().enumerate() {
++            let updated = transaction
++                .execute(
++                    "UPDATE providers
++                     SET in_failover_queue = 1, sort_index = ?1
++                     WHERE id = ?2 AND app_type = ?3",
++                    rusqlite::params![sort_index as i64, provider_id, app_type],
++                )
++                .map_err(|e| AppError::Database(e.to_string()))?;
++            if updated != 1 {
++                return Err(AppError::Message(format!(
++                    "Provider not found: {provider_id}"
++                )));
++            }
++        }
++
++        transaction
++            .commit()
++            .map_err(|e| AppError::Database(e.to_string()))
++    }
++
+     /// 检查供应商是否在故障转移队列中
+     pub fn is_in_failover_queue(
+         &self,
+@@ -147,3 +185,51 @@ impl Database {
+         Ok(available)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn provider(id: &str) -> Provider {
++        Provider::with_id(
++            id.to_string(),
++            id.to_uppercase(),
++            json!({ "auth": {} }),
++            None,
++        )
++    }
++
++    #[test]
++    fn queue_replacement_is_ordered_and_rolls_back_on_error() {
++        let database = Database::memory().expect("test database");
++        database
++            .save_provider("codex", &provider("first"))
++            .expect("save first provider");
++        database
++            .save_provider("codex", &provider("second"))
++            .expect("save second provider");
++        database
++            .replace_failover_queue("codex", &["second".to_string(), "first".to_string()])
++            .expect("replace queue");
++
++        let ordered = database
++            .get_failover_queue("codex")
++            .expect("read queue")
++            .into_iter()
++            .map(|item| item.provider_id)
++            .collect::<Vec<_>>();
++        assert_eq!(ordered, vec!["second", "first"]);
++
++        assert!(database
++            .replace_failover_queue("codex", &["missing".to_string()])
++            .is_err());
++        let after_error = database
++            .get_failover_queue("codex")
++            .expect("read queue after rollback")
++            .into_iter()
++            .map(|item| item.provider_id)
++            .collect::<Vec<_>>();
++        assert_eq!(after_error, vec!["second", "first"]);
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 1c630e8..0b96d34 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -29,6 +29,7 @@ mod prompt;
+ mod prompt_files;
+ mod provider;
+ mod proxy;
++mod remote_bridge;
+ mod services;
+ mod session_manager;
+ mod settings;
+@@ -57,7 +58,17 @@ pub use mcp::{
+     sync_single_server_to_gemini, sync_single_server_to_grokbuild,
+ };
+ pub use prompt::Prompt;
+-pub use provider::{Provider, ProviderMeta};
++pub use provider::{Provider, ProviderMeta, UsageData, UsageResult};
++pub use proxy::{
++    AppProxyConfig, GlobalProxyConfig, ProviderHealth, ProxyConfig, ProxyServerInfo, ProxyStatus,
++    ProxyTakeoverStatus,
++};
++pub use remote_bridge::{
++    check_provider_reachability, provider_supports_reachability_check,
++    query_provider_usage_for_remote, set_auto_failover_for_remote,
++    update_failover_queue_for_remote, CC_SWITCH_VERSION,
++};
++pub use services::stream_check::{HealthStatus, StreamCheckConfig, StreamCheckResult};
+ pub use services::{
+     profile::{ProfilePayload, ProfileScope, ProfileService},
+     provider::reapply_current_codex_official_live,
+diff --git a/src-tauri/src/proxy/mod.rs b/src-tauri/src/proxy/mod.rs
+index d1dc858..772641e 100644
+--- a/src-tauri/src/proxy/mod.rs
++++ b/src-tauri/src/proxy/mod.rs
+@@ -47,7 +47,10 @@ pub use provider_router::ProviderRouter;
+ #[allow(unused_imports)]
+ pub use session::{extract_session_id, SessionIdResult, SessionIdSource};
+ #[allow(unused_imports)]
+-pub use types::{ProxyConfig, ProxyServerInfo, ProxyStatus};
++pub use types::{
++    AppProxyConfig, GlobalProxyConfig, ProviderHealth, ProxyConfig, ProxyServerInfo, ProxyStatus,
++    ProxyTakeoverStatus,
++};
+ 
+ // 内部模块间共享（供子模块使用）
+ // 注意：这个导出用于模块内部，编译器可能警告未使用但实际被子模块使用
+diff --git a/src-tauri/src/services/proxy.rs b/src-tauri/src/services/proxy.rs
+index e1c870c..13d1b82 100644
+--- a/src-tauri/src/services/proxy.rs
++++ b/src-tauri/src/services/proxy.rs
+@@ -738,13 +738,37 @@ impl ProxyService {
+     /// - 开启：自动启动代理服务，仅接管当前 app 的 Live 配置
+     /// - 关闭：仅恢复当前 app 的 Live 配置；若无其它接管，则自动停止代理服务
+     pub async fn set_takeover_for_app(&self, app_type: &str, enabled: bool) -> Result<(), String> {
++        self.set_takeover_for_app_inner(app_type, enabled, false)
++            .await
++    }
++
++    /// 为远程控制进程启用接管，同时复用另一个 CC Switch 进程中已确认运行的代理。
++    ///
++    /// 调用方必须先验证外部代理的地址、端口和实时状态与共享配置一致。此路径只跳过
++    /// 当前 `ProxyService` 实例的重复启动，后续备份、Live 配置和数据库更新完全沿用
++    /// 标准接管流程。
++    pub async fn set_takeover_for_app_with_external_proxy(
++        &self,
++        app_type: &str,
++        enabled: bool,
++    ) -> Result<(), String> {
++        self.set_takeover_for_app_inner(app_type, enabled, true)
++            .await
++    }
++
++    async fn set_takeover_for_app_inner(
++        &self,
++        app_type: &str,
++        enabled: bool,
++        external_proxy_running: bool,
++    ) -> Result<(), String> {
+         let app = AppType::from_str(app_type).map_err(|e| format!("无效的应用类型: {e}"))?;
+         let app_type_str = app.as_str();
+         let _guard = self.switch_locks.lock_for_app(app_type_str).await;
+ 
+         if enabled {
+             // 1) 代理服务未运行则自动启动
+-            if !self.is_running().await {
++            if !external_proxy_running && !self.is_running().await {
+                 self.start().await?;
+             }
+ 
+@@ -4420,6 +4444,70 @@ wire_api = "responses"
+             .expect("reset settings");
+     }
+ 
++    #[tokio::test]
++    #[serial]
++    async fn external_proxy_takeover_does_not_start_a_second_proxy_server() {
++        let _home = TempHome::new();
++        crate::settings::reload_settings().expect("reload settings");
++        crate::settings::update_settings(crate::settings::AppSettings::default())
++            .expect("reset settings");
++
++        let db = Arc::new(Database::memory().expect("init db"));
++        let service = ProxyService::new(db.clone());
++        let live_auth = json!({ "OPENAI_API_KEY": "live-key" });
++        let live_config = r#"model_provider = "remote"
++model = "gpt-5"
++
++[model_providers.remote]
++name = "Remote"
++base_url = "https://remote.example/v1"
++wire_api = "responses"
++"#;
++        crate::codex_config::write_codex_live_atomic(&live_auth, Some(live_config))
++            .expect("seed Codex live config");
++
++        let mut provider = Provider::with_id(
++            "remote".to_string(),
++            "Remote".to_string(),
++            json!({
++                "auth": { "OPENAI_API_KEY": "live-key" },
++                "config": live_config
++            }),
++            None,
++        );
++        provider.category = Some("custom".to_string());
++        db.save_provider("codex", &provider).expect("save provider");
++        db.set_current_provider("codex", "remote")
++            .expect("set current provider");
++        crate::settings::set_current_provider(&AppType::Codex, Some("remote"))
++            .expect("set local current provider");
++
++        service
++            .set_takeover_for_app_with_external_proxy("codex", true)
++            .await
++            .expect("enable takeover using external proxy");
++
++        assert!(
++            !service.is_running().await,
++            "the remote process must not bind a second proxy server"
++        );
++        assert!(
++            db.get_proxy_config_for_app("codex")
++                .await
++                .expect("read Codex proxy config")
++                .enabled
++        );
++        assert!(service.detect_takeover_in_live_config_for_app(&AppType::Codex));
++
++        service
++            .set_takeover_for_app_with_external_proxy("codex", false)
++            .await
++            .expect("disable external takeover");
++        assert!(!service.is_running().await);
++        crate::settings::update_settings(crate::settings::AppSettings::default())
++            .expect("reset settings");
++    }
++
+     #[tokio::test]
+     #[serial]
+     async fn codex_sync_current_to_live_during_takeover_preserves_oauth_auth_json() {
+diff --git a/src-tauri/src/remote_bridge.rs b/src-tauri/src/remote_bridge.rs
+new file mode 100644
+index 0000000..8cdfa6a
+--- /dev/null
++++ b/src-tauri/src/remote_bridge.rs
+@@ -0,0 +1,282 @@
++//! Remote-control bridge over the existing CC Switch service layer.
++//!
++//! This module intentionally contains orchestration only. Provider switching,
++//! usage queries, proxy control, health checks, and persistence remain owned by
++//! the existing services and DAOs.
++
++use crate::app_config::AppType;
++use crate::error::AppError;
++use crate::provider::{Provider, UsageData, UsageResult};
++use crate::services::provider::ProviderService;
++use crate::services::stream_check::{StreamCheckResult, StreamCheckService};
++use crate::store::AppState;
++use std::collections::HashSet;
++
++const TEMPLATE_TYPE_GITHUB_COPILOT: &str = "github_copilot";
++const TEMPLATE_TYPE_TOKEN_PLAN: &str = "token_plan";
++const TEMPLATE_TYPE_BALANCE: &str = "balance";
++const TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION: &str = "official_subscription";
++
++pub const CC_SWITCH_VERSION: &str = env!("CARGO_PKG_VERSION");
++
++/// Whether CC Switch has a stable, user-configured endpoint that can be used
++/// for a standalone reachability check.
++///
++/// Official providers deliberately rely on the application's default OAuth
++/// endpoint and therefore have no meaningful unauthenticated probe target.
++/// Keep this in lockstep with the desktop batch-check guard in
++/// `commands::stream_check`.
++pub fn provider_supports_reachability_check(provider: &Provider) -> bool {
++    provider.category.as_deref() != Some("official")
++}
++
++/// Query usage through CC Switch's existing native/script services.
++///
++/// Managed OAuth accounts are intentionally reported as unsupported from the
++/// standalone bridge because their token managers live in Tauri state. Other
++/// templates reuse the same services as the desktop commands.
++pub async fn query_provider_usage_for_remote(
++    state: &AppState,
++    app_type: AppType,
++    provider_id: &str,
++) -> Result<UsageResult, AppError> {
++    let providers = state.db.get_all_providers(app_type.as_str())?;
++    let provider = providers.get(provider_id).ok_or_else(|| {
++        AppError::localized(
++            "provider.not_found",
++            format!("供应商不存在: {provider_id}"),
++            format!("Provider not found: {provider_id}"),
++        )
++    })?;
++    let usage_script = provider
++        .meta
++        .as_ref()
++        .and_then(|meta| meta.usage_script.as_ref());
++    let template_type = usage_script
++        .and_then(|script| script.template_type.as_deref())
++        .unwrap_or("");
++
++    if !usage_script.map(|script| script.enabled).unwrap_or(false) {
++        return Ok(UsageResult {
++            success: false,
++            data: None,
++            error: Some("unsupported".to_string()),
++        });
++    }
++
++    if template_type == TEMPLATE_TYPE_GITHUB_COPILOT {
++        return Ok(UsageResult {
++            success: false,
++            data: None,
++            error: Some("Managed OAuth usage requires the CC Switch desktop process".to_string()),
++        });
++    }
++
++    if template_type == TEMPLATE_TYPE_BALANCE {
++        let (base_url, api_key) = provider.resolve_usage_credentials(&app_type);
++        return crate::services::balance::get_balance(&base_url, &api_key)
++            .await
++            .map_err(AppError::Message);
++    }
++
++    if template_type == TEMPLATE_TYPE_TOKEN_PLAN {
++        let native = provider.resolve_usage_credentials(&app_type);
++        let base_url = usage_script
++            .and_then(|script| script.base_url.as_deref())
++            .filter(|value| !value.trim().is_empty())
++            .unwrap_or(native.0.as_str());
++        let api_key = usage_script
++            .and_then(|script| script.api_key.as_deref())
++            .filter(|value| !value.trim().is_empty())
++            .unwrap_or(native.1.as_str());
++        let quota = crate::services::coding_plan::get_coding_plan_quota(
++            base_url,
++            api_key,
++            usage_script.and_then(|script| script.access_key_id.as_deref()),
++            usage_script.and_then(|script| script.secret_access_key.as_deref()),
++            usage_script.and_then(|script| script.coding_plan_provider.as_deref()),
++            usage_script.and_then(|script| script.team_organization_id.as_deref()),
++            usage_script.and_then(|script| script.team_project_id.as_deref()),
++        )
++        .await
++        .map_err(AppError::Message)?;
++        if !quota.success {
++            return Ok(UsageResult {
++                success: false,
++                data: None,
++                error: quota.error.or(quota.credential_message),
++            });
++        }
++        let data = quota
++            .tiers
++            .into_iter()
++            .map(|tier| UsageData {
++                plan_name: Some(tier.name),
++                extra: tier.resets_at,
++                is_valid: Some(true),
++                invalid_message: None,
++                total: Some(100.0),
++                used: Some(tier.utilization),
++                remaining: Some((100.0 - tier.utilization).max(0.0)),
++                unit: Some("%".to_string()),
++            })
++            .collect::<Vec<_>>();
++        return Ok(UsageResult {
++            success: true,
++            data: (!data.is_empty()).then_some(data),
++            error: None,
++        });
++    }
++
++    if template_type == TEMPLATE_TYPE_OFFICIAL_SUBSCRIPTION {
++        let quota = crate::services::subscription::get_subscription_quota(app_type.as_str())
++            .await
++            .map_err(AppError::Message)?;
++        if !quota.success {
++            return Ok(UsageResult {
++                success: false,
++                data: None,
++                error: quota.error.or(quota.credential_message),
++            });
++        }
++        let data = quota
++            .tiers
++            .into_iter()
++            .map(|tier| UsageData {
++                plan_name: Some(tier.name),
++                extra: tier.resets_at,
++                is_valid: Some(true),
++                invalid_message: None,
++                total: Some(100.0),
++                used: Some(tier.utilization),
++                remaining: Some((100.0 - tier.utilization).max(0.0)),
++                unit: Some("%".to_string()),
++            })
++            .collect::<Vec<_>>();
++        return Ok(UsageResult {
++            success: true,
++            data: (!data.is_empty()).then_some(data),
++            error: None,
++        });
++    }
++
++    ProviderService::query_usage(state, app_type, provider_id).await
++}
++
++/// Run CC Switch's reachability service and persist the standard check log.
++pub async fn check_provider_reachability(
++    state: &AppState,
++    app_type: AppType,
++    provider_id: &str,
++) -> Result<StreamCheckResult, AppError> {
++    let providers = state.db.get_all_providers(app_type.as_str())?;
++    let provider = providers
++        .get(provider_id)
++        .ok_or_else(|| AppError::Message(format!("Provider not found: {provider_id}")))?;
++    if !provider_supports_reachability_check(provider) {
++        return Err(AppError::Message(
++            "Official providers do not expose a reachability-check target".to_string(),
++        ));
++    }
++    let config = state.db.get_stream_check_config()?;
++    let result = StreamCheckService::check_with_retry(&app_type, provider, &config, None).await?;
++    let _ = state
++        .db
++        .save_stream_check_log(provider_id, &provider.name, app_type.as_str(), &result);
++    Ok(result)
++}
++
++/// Enable or disable auto failover using the same prerequisites and P1 switch
++/// behavior as the desktop command, without Tauri UI event emission.
++pub async fn set_auto_failover_for_remote(
++    state: &AppState,
++    app_type: AppType,
++    enabled: bool,
++) -> Result<(), AppError> {
++    let app = app_type.as_str();
++    let mut config = state.db.get_proxy_config_for_app(app).await?;
++    if enabled && !config.enabled {
++        return Err(AppError::Message(
++            "Proxy takeover must be enabled before failover".to_string(),
++        ));
++    }
++
++    if enabled {
++        let mut queue = state.db.get_failover_queue(app)?;
++        if queue.is_empty() {
++            let current = ProviderService::current(state, app_type.clone())?;
++            if current.is_empty() {
++                return Err(AppError::Message(
++                    "Failover queue is empty and no current provider is set".to_string(),
++                ));
++            }
++            state.db.add_to_failover_queue(app, &current)?;
++            queue = state.db.get_failover_queue(app)?;
++        }
++        let first = queue
++            .first()
++            .ok_or_else(|| AppError::Message("Failover queue is empty".to_string()))?;
++        state
++            .proxy_service
++            .switch_proxy_target(app, &first.provider_id)
++            .await
++            .map_err(AppError::Message)?;
++    }
++
++    config.auto_failover_enabled = enabled;
++    state.db.update_proxy_config_for_app(config).await
++}
++
++/// Replace failover membership/order after validating every provider ID.
++pub fn update_failover_queue_for_remote(
++    state: &AppState,
++    app_type: AppType,
++    provider_ids: &[String],
++) -> Result<(), AppError> {
++    let providers = state.db.get_all_providers(app_type.as_str())?;
++    let mut seen = HashSet::new();
++    for provider_id in provider_ids {
++        if !seen.insert(provider_id) {
++            return Err(AppError::Message(format!(
++                "Duplicate provider in queue: {provider_id}"
++            )));
++        }
++        if !providers.contains_key(provider_id) {
++            return Err(AppError::Message(format!(
++                "Provider not found: {provider_id}"
++            )));
++        }
++    }
++
++    state
++        .db
++        .replace_failover_queue(app_type.as_str(), provider_ids)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn provider(category: Option<&str>) -> Provider {
++        let mut provider = Provider::with_id(
++            "provider".to_string(),
++            "Provider".to_string(),
++            json!({}),
++            None,
++        );
++        provider.category = category.map(str::to_string);
++        provider
++    }
++
++    #[test]
++    fn official_providers_do_not_support_reachability_checks() {
++        assert!(!provider_supports_reachability_check(&provider(Some(
++            "official"
++        ))));
++        assert!(provider_supports_reachability_check(&provider(Some(
++            "third_party"
++        ))));
++        assert!(provider_supports_reachability_check(&provider(None)));
++    }
++}
